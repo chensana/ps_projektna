@@ -58,9 +58,9 @@ func toStatus(err error) error {
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, storage.UserNotFoundError):
+	case errors.Is(err, storage.ErrUserNotFound):
 		return status.Error(codes.NotFound, err.Error())
-	case errors.Is(err, storage.UserExistsError):
+	case errors.Is(err, storage.ErrUserExists):
 		return status.Error(codes.AlreadyExists, err.Error())
 	default:
 		return status.Error(codes.Internal, err.Error())
@@ -68,7 +68,12 @@ func toStatus(err error) error {
 }
 
 func (s *serverStorage) CreateUser(ctx context.Context, in *klepec.CreateUserRequest) (*klepec.User, error) {
-	userId, err := s.storage.CreateUser(in.Name)
+	request := storage.CreateUserRequest{
+		Name:      in.Name,
+		RequestId: in.RequestId,
+	}
+
+	userId, err := s.storage.CreateUser(request)
 	if err != nil {
 		return nil, toStatus(err)
 	}
@@ -77,13 +82,29 @@ func (s *serverStorage) CreateUser(ctx context.Context, in *klepec.CreateUserReq
 }
 
 func (s *serverStorage) AppendTurn(ctx context.Context, in *klepec.AppendTurnRequest) (*klepec.AppendTurnResponse, error) {
-	turnS, tokenUsageS, duplicate, err := s.storage.AppendTurn(in.UserId, in.RequestId, in.UserText, in.AssistantText, in.PromptTokens, in.AnswerTokens)
+	request := storage.AppendTurnRequest{
+		UserId:        in.UserId,
+		RequestId:     in.RequestId,
+		UserText:      in.UserText,
+		AssistantText: in.AssistantText,
+		PromptTokens:  in.PromptTokens,
+		AnswerTokens:  in.AnswerTokens,
+	}
+
+	turnS, tokenUsage, duplicate, err := s.storage.AppendTurn(request)
 	if err != nil {
 		return nil, toStatus(err)
 	}
 
-	turn := &klepec.Turn{Seq: turnS.Sequence, UserText: turnS.UserText, AssistantText: turnS.AssistantText}
-	usage := &klepec.TokenUsage{PromptTokens: tokenUsageS.PromptTokens, AnswerTokens: tokenUsageS.AnswerTokens, TotalTokens: tokenUsageS.TotalTokens}
+	turn := &klepec.Turn{
+		Seq:           turnS.Sequence,
+		UserText:      turnS.UserText,
+		AssistantText: turnS.AssistantText}
+
+	usage := &klepec.TokenUsage{
+		PromptTokens: tokenUsage.PromptTokens,
+		AnswerTokens: tokenUsage.AnswerTokens,
+		TotalTokens:  tokenUsage.TotalTokens}
 
 	return &klepec.AppendTurnResponse{Turn: turn, Usage: usage, Duplicate: duplicate}, nil
 }
