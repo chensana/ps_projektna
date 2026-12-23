@@ -4,8 +4,8 @@ import (
 	"context"
 	"sync"
 	"time"
-	"hash/fnv"
-	"encoding/binary"
+
+	"strconv"
 
 	pb "klepec/proto/klepec"
 	"google.golang.org/grpc"
@@ -16,95 +16,99 @@ import (
 	"github.com/hankcheah/rendezvous" // hash
 )
 
+type rendezvousRouter interface {
+	AddNode(node string)
+	RemoveNode(node string)
+	Resolve(key string) string
+}
+
 type Gateway struct {
 	pb.UnimplementedGatewayServer
 
 	mu				sync.RWMutex
-	storage			pb.NodeInfo	// a se je shramba ze prijavila na gateway
-	hasStorage		bool
+	storage			*pb.NodeInfo	// a se je shramba ze prijavila na gateway
 	inferenceLast	map[string]time.Time 	// node_id -> zadnji heartbeat
-	inferenceInfo	map[string]pb.NodeInfo		// node_id -> podatki vozlisca
+	inferenceInfo	map[string]*pb.NodeInfo	// node_id -> podatki vozlisca
+	hash			rendezvousRouter
 }
 
 func NewGateway() *Gateway {
 	return &Gateway{
-		hasStorage:		false,
 		inferenceLast:	make(map[string]time.Time),
-		inferenceInfo:	make(map[string]pb.NodeInfo),
+		inferenceInfo:	make(map[string]*pb.NodeInfo),
+		hash:			rendezvous.New(),
 	}
 }
 
 // TO DO
-func (g *Gateway) CreateUser(req pb.CreateUserRequest) (int64, error) {
-	g.mu.RLock()
-
-	if len(g.inferenceInfo) == 0 {
-		g.mu.RUnlock()
-		return 0, status.Error(codes.Unavailable, "no inference available")
+func (g *Gateway) CreateUser(ctx context.Context, req *pb.CreateUserRequest) (*pb.User, error) {
+	if req.RequestId == "" {
+		return nil, status.Error(codes.InvalidArgument, "request_id is required")
 	}
 
-	if !g.hasStorage {
+	g.mu.RLock()
+
+	if  g.storage == nil || g.storage.Address == "" {
 		g.mu.RUnlock()
-		return 0, status.Error(codes.Unavailable, "no storage available")
+		return nil, status.Error(codes.Unavailable, "no storage available")
 	}
 
 	address := g.storage.Address
 	g.mu.RUnlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
-		return 0, status.Errorf(codes.Unavailable, "failed to connect to storage: %v", err)
+		return nil, status.Errorf(codes.Unavailable, "failed to connect to storage: %v", err)
 	}
 	defer conn.Close()
 
 	client := pb.NewStorageClient(conn)
-	user, err := client.CreateUser(ctx, &pb.CreateUserRequest{
+	user, err := client.CreateUser(reqCtx, &pb.CreateUserRequest{
 		Name:      req.Name,
 		RequestId: req.RequestId,
 	})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 
-	return user.GetId(), nil
+	return user, nil
 }
 
-hash := rendezvous.New()
-
-func (g *Gateway) GetServingNode(req pb.ServingNodeRequest) (pb.NodeInfo, error) {
-	id := req.Node.Node_id
-	if id == "" {
-		return pb.NodeInfo{}, status.Error(codes.InvalidArgument, "node is required")
+func (g *Gateway) GetServingNode(ctx context.Context, req *pb.ServingNodeRequest) (*pb.ServingNodeResponse, error) {
+	id := req.UserId
+	if id == 0 {
+		return nil, status.Error(codes.InvalidArgument, "node is required")
 	}
 
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
 	if len(g.inferenceInfo) == 0 {
-		return pb.NodeInfo{}, status.Error(codes.Unavailable, "no inference available")
+		return nil, status.Error(codes.Unavailable, "no inference available")
 	}
 
-	referenceID := hash.Resolve(id)
+	referenceID := g.hash.Resolve(strconv.FormatInt(id, 10))
 
 	if referenceID == "" {
-		return pb.NodeInfo{}, status.Error(codes.NotFound, "unknown node ID")
+		return nil, status.Error(codes.NotFound, "unknown node ID")
 	}
 
 	// nism zih kaj se zgodi, ce tega streznika ni vec, treba pogledat
 	theChosenOne, ok := g.inferenceInfo[referenceID]
 	if !ok {
-		return pb.NodeInfo{}, status.Error(codes.NotFound, "unknown node")
+		return nil, status.Error(codes.NotFound, "unknown node")
 	}
-
-	return theChosenOne, nil
+	return &pb.ServingNodeResponse{
+		Node: theChosenOne,
+	}, nil
 }
 
-func (g *Gateway) Register(req pb.RegisterRequest) (pb.ClusterState, error) { 
+func (g *Gateway) Register(ctx context.Context, req *pb.RegisterRequest) (*pb.ClusterState, error) { 
 	if req.Node == nil {
-		return pb.ClusterState{}, status.Error(codes.InvalidArgument, "node is required")
+		return nil, status.Error(codes.InvalidArgument, "node is required")
 	}
 
 	g.mu.Lock()
@@ -112,31 +116,33 @@ func (g *Gateway) Register(req pb.RegisterRequest) (pb.ClusterState, error) {
 
 	switch req.Node.Type {
 	case 1: 
-		id := req.Node.Node_id
+		id := req.Node.NodeId
+		if id == "" {
+			return nil, status.Error(codes.InvalidArgument, "node_id is required")
+		}
 		g.inferenceInfo[id] = req.Node
 		g.inferenceLast[id] = time.Now()
-		hash.AddNode(id)
+		g.hash.AddNode(id)
 	case 2: 
 		g.storage = req.Node
-		g.hasStorage = true
 	default:
-		return pb.ClusterState{}, status.Error(codes.InvalidArgument, "unknown node type")
+		return nil, status.Error(codes.InvalidArgument, "unknown node type")
 	}
 
-	nodes := make([]pb.NodeInfo, 0, len(g.inferenceInfo))
+	nodes := make([]*pb.NodeInfo, 0, len(g.inferenceInfo))
 	for _, info := range g.inferenceInfo {
 		nodes = append(nodes, info)
 	}
 
-	return pb.ClusterState{Storage: g.storage, Inference_nodes: nodes}, nil
+	return &pb.ClusterState{Storage: g.storage, InferenceNodes: nodes}, nil
 }
 
 const inferenceTTL = 5 * time.Second
 
-func (g *Gateway) Heartbeat(req pb.HeartbeatRequest) (pb.ClusterState, error) {
-	id := req.Node_id
+func (g *Gateway) Heartbeat(ctx context.Context, req *pb.HeartbeatRequest) (*pb.ClusterState, error) {
+	id := req.NodeId
 	if id == "" {
-		return pb.ClusterState{}, status.Error(codes.InvalidArgument, "node is required")
+		return nil, status.Error(codes.InvalidArgument, "node is required")
 	}
 
 	g.mu.Lock()
@@ -144,32 +150,32 @@ func (g *Gateway) Heartbeat(req pb.HeartbeatRequest) (pb.ClusterState, error) {
 
 	now := time.Now()
 
-	_, ok := g.inferenceInfo[req.Node_id]
+	_, ok := g.inferenceInfo[req.NodeId]
 	if !ok {
-		return pb.ClusterState{}, status.Error(codes.NotFound, "node not registered")
+		return nil, status.Error(codes.NotFound, "node not registered")
 	}	
 	
 	g.inferenceLast[id] = now
 
-	nodes := make([]pb.NodeInfo, 0, len(g.inferenceInfo))
+	nodes := make([]*pb.NodeInfo, 0, len(g.inferenceInfo))
 
 	for nodeID, last := range g.inferenceLast {
 		if now.Sub(last) > inferenceTTL {
 			delete(g.inferenceInfo, nodeID)
 			delete(g.inferenceLast, nodeID)
-			hash.RemoveNode(nodeID)
+			g.hash.RemoveNode(nodeID)
 			continue
 		} 
 
 		nodeInfo, ok := g.inferenceInfo[nodeID]
 		if !ok {
 			delete(g.inferenceLast, nodeID)
-			hash.RemoveNode(nodeID)
+			g.hash.RemoveNode(nodeID)
 			continue
 		}
 
 		nodes = append(nodes, nodeInfo)
 	}
 
-	return pb.ClusterState{Storage: g.storage, Inference_nodes: nodes}, nil
+	return &pb.ClusterState{Storage: g.storage, InferenceNodes: nodes}, nil
 }
