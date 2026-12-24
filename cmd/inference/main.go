@@ -38,7 +38,6 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// 1. Inicializacija vozlišča, registracija pri Gatewayu in heartbeat
 	node, err := inference.NewNode(inference.Config{
 		NodeID:            *nodeID,
 		Address:           *publicAddr,
@@ -61,7 +60,7 @@ func main() {
 
 	go node.StartHeartbeat(ctx)
 
-	// 2. Povezava na Storage
+	// na storage
 	storageConn, err := grpc.NewClient(targetStorageAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		log.Fatalf("failed to connect to storage (%s): %v", targetStorageAddr, err)
@@ -70,10 +69,8 @@ func main() {
 
 	storageClient := pb.NewStorageClient(storageConn)
 
-	// 3. Mock LLM odjemalec
 	llmClient := &mockLLMClient{}
 
-	// 4. gRPC strežnik za ChatService
 	lis, err := net.Listen("tcp", *addr)
 	if err != nil {
 		log.Fatalf("failed to listen on %s: %v", *addr, err)
@@ -91,7 +88,6 @@ func main() {
 		}
 	}()
 
-	// 5. Čakanje na signal za zaustavitev ali napako strežnika
 	select {
 	case <-ctx.Done():
 		log.Printf("[%s] shutting down...", *nodeID)
