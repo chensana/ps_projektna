@@ -139,6 +139,20 @@ func (g *Gateway) Register(ctx context.Context, req *pb.RegisterRequest) (*pb.Cl
 
 const inferenceTTL = 5 * time.Second
 
+// zdej se strezniki brisejo tut ce ne poslejo heartbeat
+func (g *Gateway) PruneExpired(now time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	for nodeID, last := range g.inferenceLast {
+		if now.Sub(last) > inferenceTTL {
+			delete(g.inferenceInfo, nodeID)
+			delete(g.inferenceLast, nodeID)
+			g.hash.RemoveNode(nodeID)
+		}
+	}
+}
+
 func (g *Gateway) Heartbeat(ctx context.Context, req *pb.HeartbeatRequest) (*pb.ClusterState, error) {
 	id := req.NodeId
 	if id == "" {
@@ -159,14 +173,7 @@ func (g *Gateway) Heartbeat(ctx context.Context, req *pb.HeartbeatRequest) (*pb.
 
 	nodes := make([]*pb.NodeInfo, 0, len(g.inferenceInfo))
 
-	for nodeID, last := range g.inferenceLast {
-		if now.Sub(last) > inferenceTTL {
-			delete(g.inferenceInfo, nodeID)
-			delete(g.inferenceLast, nodeID)
-			g.hash.RemoveNode(nodeID)
-			continue
-		} 
-
+	for nodeID := range g.inferenceLast {
 		nodeInfo, ok := g.inferenceInfo[nodeID]
 		if !ok {
 			delete(g.inferenceLast, nodeID)
